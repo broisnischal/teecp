@@ -2,7 +2,16 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { ProcessManager } from "./core/process-manager.ts";
+import { IN_MEMORY_LOG_CAP, ProcessManager } from "./core/process-manager.ts";
+import {
+  clearJournalFile,
+  journalEntryCountHint,
+  JOURNAL_TOOL_READ_CAP,
+  readJournalTail,
+  readJournalTailErrors,
+  resolveTapdJournalPath,
+  searchLogEntries,
+} from "./core/journal.ts";
 
 const manager = new ProcessManager();
 
@@ -112,6 +121,7 @@ server.tool(
   {},
   () => {
     const state = manager.getState();
+    const jp = resolveTapdJournalPath();
     return {
       content: [
         {
@@ -124,8 +134,65 @@ server.tool(
             cwd: state.cwd,
             startedAt: state.startedAt,
             exitCode: state.exitCode,
-            logCount: manager.logCount,
+            logCount: jp ? journalEntryCountHint(jp) : manager.logCount,
+            logSource: jp ? "journal" : "child",
+            tapdJournal: jp,
+            childMemoryLogCap: IN_MEMORY_LOG_CAP,
+            journalToolReadCap: JOURNAL_TOOL_READ_CAP,
           }),
+        },
+      ],
+    };
+  },
+);
+
+// ── clear_journal ─────────────────────────────────────────────────────────────
+server.tool(
+  "clear_journal",
+  "Truncate the TAPD journal file (empty file). Requires TAPD_JOURNAL to point at the file; restart the pipe/dev process after clearing if it keeps writing.",
+  {},
+  () => {
+    const jp = resolveTapdJournalPath();
+    if (!jp) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              error:
+                "TAPD_JOURNAL is not set — set it to your journal path in MCP env, then restart.",
+            }),
+          },
+        ],
+      };
+    }
+    const r = clearJournalFile(jp);
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            r.ok ? { ok: true, path: jp } : { ok: false, error: r.error },
+          ),
+        },
+      ],
+    };
+  },
+);
+
+// ── clear_memory_logs ───────────────────────────────────────────────────────────
+server.tool(
+  "clear_memory_logs",
+  "Clear the in-memory log ring buffer for the MCP-managed child process only. Does not delete the journal file.",
+  {},
+  () => {
+    manager.clearMemoryLogs();
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ ok: true, cleared: "memory" }),
         },
       ],
     };
@@ -141,15 +208,26 @@ server.tool(
       .number()
       .int()
       .min(1)
-      .max(500)
+      .max(JOURNAL_TOOL_READ_CAP)
       .default(50)
       .describe("Number of lines to return"),
   },
   ({ limit }) => {
-    const logs = manager.getRecentLogs(limit);
+    const jp = resolveTapdJournalPath();
+    const cap = Math.min(limit, JOURNAL_TOOL_READ_CAP);
+    const logs = jp
+      ? readJournalTail(jp, cap)
+      : manager.getRecentLogs(limit);
     return {
       content: [
-        { type: "text", text: JSON.stringify({ count: logs.length, logs }) },
+        {
+          type: "text",
+          text: JSON.stringify({
+            count: logs.length,
+            logs,
+            source: jp ? "journal" : "child",
+          }),
+        },
       ],
     };
   },
@@ -164,17 +242,24 @@ server.tool(
       .number()
       .int()
       .min(1)
-      .max(200)
+      .max(JOURNAL_TOOL_READ_CAP)
       .default(20)
       .describe("Max errors to return"),
   },
   ({ limit }) => {
-    const errors = manager.getErrors(limit);
+    const jp = resolveTapdJournalPath();
+    const errors = jp
+      ? readJournalTailErrors(jp, limit)
+      : manager.getErrors(limit);
     return {
       content: [
         {
           type: "text",
-          text: JSON.stringify({ count: errors.length, errors }),
+          text: JSON.stringify({
+            count: errors.length,
+            errors,
+            source: jp ? "journal" : "child",
+          }),
         },
       ],
     };
@@ -195,17 +280,26 @@ server.tool(
       .number()
       .int()
       .min(1)
-      .max(200)
+      .max(JOURNAL_TOOL_READ_CAP)
       .default(50)
       .describe("Max results to return"),
   },
   ({ query, limit }) => {
-    const results = manager.searchLogs(query, limit);
+    const jp = resolveTapdJournalPath();
+    const pool = jp
+      ? readJournalTail(jp, JOURNAL_TOOL_READ_CAP)
+      : manager.getRecentLogs(JOURNAL_TOOL_READ_CAP);
+    const results = searchLogEntries(pool, query, limit);
     return {
       content: [
         {
           type: "text",
-          text: JSON.stringify({ query, count: results.length, results }),
+          text: JSON.stringify({
+            query,
+            count: results.length,
+            results,
+            source: jp ? "journal" : "child",
+          }),
         },
       ],
     };

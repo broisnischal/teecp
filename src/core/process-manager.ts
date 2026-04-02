@@ -1,8 +1,12 @@
-import { statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { classifyLevel } from "./classifier.ts";
+import { appendJournalEntry, resolveTapdJournalPath, searchLogEntries } from "./journal.ts";
 import type { LogEntry, ProcessState } from "../types.ts";
 
-const BUFFER_SIZE = 2000;
+/** In-memory ring buffer size (lines) for the MCP-spawned child. */
+export const IN_MEMORY_LOG_CAP = 50_000;
+const BUFFER_SIZE = IN_MEMORY_LOG_CAP;
 
 function assertDirectory(cwd: string): void {
   if (!cwd.trim()) {
@@ -109,6 +113,16 @@ export class ProcessManager {
     const entry: LogEntry = { ts: Date.now(), level, source, text };
     this.logs.push(entry);
     if (this.logs.length > BUFFER_SIZE) this.logs.shift();
+
+    const journalPath = resolveTapdJournalPath();
+    if (journalPath) {
+      try {
+        mkdirSync(dirname(journalPath), { recursive: true });
+        appendJournalEntry(journalPath, entry);
+      } catch {
+        // keep in-memory buffer only if journal is not writable
+      }
+    }
   }
 
   private async watchExit(expectedGen: number): Promise<void> {
@@ -174,18 +188,15 @@ export class ProcessManager {
   }
 
   searchLogs(query: string, limit = 100): LogEntry[] {
-    let matcher: (text: string) => boolean;
-    try {
-      const re = new RegExp(query, "i");
-      matcher = (text) => re.test(text);
-    } catch {
-      const q = query.toLowerCase();
-      matcher = (text) => text.toLowerCase().includes(q);
-    }
-    return this.logs.filter((l) => matcher(l.text)).slice(-limit);
+    return searchLogEntries(this.logs, query, limit);
   }
 
   get logCount(): number {
     return this.logs.length;
+  }
+
+  /** Drop in-memory lines; does not truncate TAPD_JOURNAL on disk. */
+  clearMemoryLogs(): void {
+    this.logs = [];
   }
 }
